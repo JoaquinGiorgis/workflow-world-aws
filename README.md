@@ -27,6 +27,7 @@ See [Status](#status) for what has and has not been tested.
 - [AWS resources](#aws-resources)
 - [Worker mode and Lambda mode](#worker-mode-and-lambda-mode)
 - [IAM](#iam)
+- [Encryption](#encryption)
 - [How data is stored](#how-data-is-stored)
 - [Limits](#limits)
 - [Upgrading a table without GSI3](#upgrading-a-table-without-gsi3)
@@ -114,6 +115,12 @@ unset. `createWorld()` validates everything up front and throws an
 | `WORKFLOW_AWS_ENDPOINT`           | `endpoint`         | no       | Endpoint for every client, for LocalStack or moto (`http://localhost:4566`)             |
 | `WORKFLOW_AWS_BASE_URL`           | `baseUrl`          | no       | Base URL for HTTP deliveries. Default `WORKFLOW_LOCAL_BASE_URL`, then `localhost:$PORT` |
 
+| Variable                              | Option                 | Description                                                                                        |
+| ------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------- |
+| `WORKFLOW_AWS_ENCRYPTION_KEYS`        | `encryptionKeys`       | JSON array of root keys; turns on [encryption](#encryption). Unset or empty: data is not encrypted |
+| `WORKFLOW_AWS_KMS_KEY_ID`             | `kmsKeyId`             | KMS key (id, ARN or alias) the `kmsCiphertext` entries must be encrypted under                     |
+| `WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT` | `kmsEncryptionContext` | JSON object of strings, the encryption context of the `kmsCiphertext` entries                      |
+
 | Variable                                  | Option                     | Default | Description                                                                             |
 | ----------------------------------------- | -------------------------- | ------- | --------------------------------------------------------------------------------------- |
 | `WORKFLOW_AWS_CONCURRENCY`                | `concurrency`              | `10`    | Messages each queue (workflow, step) runs at once; in Lambda mode, records of one event |
@@ -133,7 +140,12 @@ Other `createWorld()` options:
   attempts of at most 30 seconds (`maxAttempts: 3`, `requestHandler:
   { requestTimeout: 30_000, throwOnRequestTimeout: true }`), so one request
   takes at most 130 seconds (see Idempotency under
-  [How data is stored](#queue)).
+  [How data is stored](#queue)). A `kms` client is used for
+  [encryption keys wrapped by KMS](#encryption); without one, the World
+  creates its own from `region` and `endpoint` when it needs it, and
+  destroys that one on `close()`.
+- `getEncryptionKeyForRun`: a function giving each run's encryption key,
+  instead of a key list (see [Encryption](#encryption)).
 - `retry`: how a write that loses a race with another writer of the same
   run is retried (`maxAttempts`, `immediateAttempts`, `baseDelayMs`,
   `maxDelayMs`). By default 40 attempts, the first two at once, then
@@ -377,6 +389,168 @@ works:
 - Creating the resources (`pnpm bootstrap:local`, the SAM template in
   `examples/hono`) needs more: that is a deploy-time role, not the
   World's.
+- [Encryption](#encryption) with a KMS-wrapped key needs `kms:Decrypt` on
+  that key; the statement is in that section.
+
+## Encryption
+
+Turn it on in production. Without it, run inputs and outputs, errors,
+hook payloads and stream chunks are stored in DynamoDB and S3 as they
+are, readable by anyone who can read the table, the bucket or their
+backups. It is off unless configured, so upgrading changes nothing for an
+existing deployment.
+
+**What is encrypted.** The Workflow runtime encrypts run inputs, outputs,
+errors, hook payloads and metadata, and stream chunks with AES-256-GCM
+before they reach the World, whenever the World gives it a key for the
+run, so the table and the bucket hold only ciphertext for them.
+The World only provides the keys (`getEncryptionKeyForRun()`), with the
+same scheme as world-postgres:
+
+- **A root key**: 32 random bytes, kept outside the table, best wrapped by
+  AWS KMS.
+- **A per-run key**: HKDF-SHA256 of the root key, with 32 zero bytes as
+  salt and `workflow-world-aws|<runId>` as info. Every process derives the
+  same key without I/O. That label is part of the key of every stored
+  ciphertext: a World that used another one could not read them.
+- **A key list**: entries with an `id` and a `from` time. A run uses the
+  newest entry whose `from` is at or before its creation time, read from
+  the ULID in its id, so no key id is stored per run. Runs created before
+  the oldest entry, or under an entry whose `key` is `null`, are stored
+  unencrypted.
+
+Ids, workflow and step names, statuses and timestamps stay readable, and
+so do the runs created before encryption was turned on: existing data is
+not rewritten, and those runs keep working.
+
+### Set it up with KMS
+
+1. A symmetric KMS key (one you already have works too):
+
+   ```bash
+   aws kms create-key --description "Workflow root keys for my-app"
+   aws kms create-alias --alias-name alias/my-app-workflow --target-key-id <key-id>
+   ```
+
+2. A root key wrapped by it, generated so that nobody sees its plaintext,
+   and bound to an encryption context that names the application, so
+   another application allowed to use the same KMS key cannot unwrap it:
+
+   ```bash
+   aws kms generate-data-key-without-plaintext \
+     --key-id alias/my-app-workflow --key-spec AES_256 \
+     --encryption-context app=my-app \
+     --query CiphertextBlob --output text
+   ```
+
+   `aws kms generate-data-key --key-id alias/my-app-workflow --key-spec
+   AES_256 --query CiphertextBlob --output text` gives the same kind of
+   blob, but KMS also returns the plaintext to whoever runs it.
+
+3. The same variables on every process that uses the World: the app, its
+   workers or Lambda functions, and whatever reads runs (the web UI, the
+   CLI):
+
+   ```bash
+   WORKFLOW_AWS_ENCRYPTION_KEYS='[{"id":"k1","from":"2027-01-15T00:00:00Z","kmsCiphertext":"AQIDAHh..."}]'
+   WORKFLOW_AWS_KMS_KEY_ID=alias/my-app-workflow
+   WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT='{"app":"my-app"}'
+   ```
+
+   The wrapped key can live in plain configuration: without `kms:Decrypt`
+   on the KMS key, and the right context, it is useless.
+
+Each entry of `WORKFLOW_AWS_ENCRYPTION_KEYS` has an `id` (unique, named in
+error messages), a `from` (an ISO 8601 time with `Z` or a UTC offset, or a
+bare date read as UTC; the `encryptionKeys` option also takes a `Date` or
+epoch milliseconds), and exactly one of `kmsCiphertext` (base64) and
+`key`. `WORKFLOW_AWS_KMS_KEY_ID` is optional; set, KMS refuses a blob made
+under any other key. `createWorld()` refuses to start on invalid JSON, a
+duplicate `id` or `from`, a `from` without a timezone, a `key` that is not
+32 bytes, or KMS settings without a `kmsCiphertext` entry to apply to.
+
+**Give `from` a time in the future**, after every process has loaded the
+list (a day after the deploy, say). A process without the list still
+starts and creates plaintext runs, but fails every encrypted run it picks
+up; a rolling update, or a rollback to a build without the list, does
+exactly that. Ship the list at least one release before its `from`.
+
+**When the key is unwrapped.** `createWorld()` starts the `Decrypt` of
+each `kmsCiphertext` entry right away, in the background, and the process
+keeps the root key in memory from then on; every run's key is derived
+locally. KMS is never called per run.
+
+- Worker mode: `world.start()` waits for the unwrap and rejects if it
+  failed, before recovering or starting the worker, so a worker never runs
+  without its keys. A later `start()` tries again.
+- Lambda mode, and processes that only start runs: whatever needs a key
+  waits for the unwrap. If it failed, that operation fails (in Lambda
+  mode the record is reported and comes back from the queue), and the
+  next one asks KMS again.
+- The World never falls back to storing plaintext on a KMS error.
+
+So a KMS outage stops new processes (Lambda cold starts, scale-up), not
+the ones already running.
+
+**Cost.** One `Decrypt` per `kmsCiphertext` entry per process, so one per
+Lambda cold start, plus a few microseconds of HKDF per key the runtime
+asks for.
+
+**IAM.** Every process with the list needs `kms:Decrypt` on the KMS key,
+next to the [policy above](#iam). The condition limits it to your
+encryption context:
+
+```json
+{
+  "Sid": "WorkflowEncryptionKeys",
+  "Effect": "Allow",
+  "Action": ["kms:Decrypt"],
+  "Resource": ["arn:aws:kms:<region>:<account-id>:key/<key-id>"],
+  "Condition": {
+    "StringEquals": { "kms:EncryptionContext:app": "my-app" }
+  }
+}
+```
+
+Generating the wrapped key needs `kms:GenerateDataKeyWithoutPlaintext`,
+once, from a deploy-time role. The World creates a KMS client (same region
+and endpoint as its other clients) only when the list has a
+`kmsCiphertext` entry; with `clients`, pass `kms` there, or it creates one.
+
+### Rotate, disable, retire
+
+Every change is a change to the list:
+
+```text
+[
+  { "id": "k2", "from": "2027-03-01T00:00:00Z", "kmsCiphertext": "AQIDAHi..." },
+  { "id": "k1", "from": "2027-01-15T00:00:00Z", "kmsCiphertext": "AQIDAHh..." }
+]
+```
+
+- **Rotate**: add an entry with a later `from`, in the future as above.
+  Older runs keep the entry they were created under.
+- **Disable**: add an entry with `"key": null`. New runs are stored
+  unencrypted; older entries still decrypt older runs.
+- **Retire**: removing an entry makes everything it encrypted unreadable,
+  backups included. Remove one only once its runs have finished and their
+  data is no longer needed.
+
+Rotating the KMS key itself (automatic key rotation) needs no change: KMS
+still decrypts blobs made under its earlier key material.
+
+### Without KMS, or with another key scheme
+
+For local development, an entry can hold the root key itself:
+`{"id":"dev","from":"2020-01-01","key":"<base64>"}`, with the key from
+`openssl rand -base64 32`. The whole variable is then a secret.
+
+For a scheme the list cannot express (a key per tenant, say), pass
+`getEncryptionKeyForRun(runId, context)` to `createWorld()`. It returns the
+run's 32-byte key, or `undefined` to store the run unencrypted. Every
+process must return the same key for a run, an error fails the operation
+that needed the key, and the runtime calls it several times per delivery,
+so cache any I/O. It cannot be combined with a key list.
 
 ## How data is stored
 
@@ -607,6 +781,15 @@ update per run, safe to run again) with the clients you pass it.
 **`AwsWorldConfigError: Invalid AWS World configuration`.** A required
 variable is missing or a value is invalid; the message lists each problem
 and the variable or option to set.
+
+**`Could not decrypt the kmsCiphertext of encryption key entry "…" with
+AWS KMS (…)`.** The process could not unwrap a root key; the name in
+parentheses is KMS's error. `AccessDeniedException`: the role has no
+`kms:Decrypt` on the key, or the context does not match the policy's
+condition. `InvalidCiphertextException`: the blob was made under another
+key than `WORKFLOW_AWS_KMS_KEY_ID`, or with another encryption context
+than `WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT`. `world.start()` rejects with
+it; in Lambda mode, the records that need the key fail until it works.
 
 **`MissingTableIndexError: The DynamoDB table "…" has no index "GSI3"`.**
 The table was created without GSI3. See

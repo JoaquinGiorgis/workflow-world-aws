@@ -1,11 +1,22 @@
+import type { KMSClient } from '@aws-sdk/client-kms';
 import {
   mintedSpecVersion,
   type Queue,
   reenqueueActiveRuns,
   type World,
 } from '@workflow/world';
-import { type AwsClients, createClients, destroyClients } from './clients.js';
+import {
+  type AwsClients,
+  createClients,
+  createKmsClient,
+  destroyClients,
+} from './clients.js';
 import { type AwsWorldOptions, resolveConfig } from './config.js';
+import {
+  createKeyListResolver,
+  toWorldKeyFunction,
+  usesKms,
+} from './encryption.js';
 import { createSqsQueue } from './queue/index.js';
 import type {
   SqsBatchResponse,
@@ -92,6 +103,38 @@ export type AwsWorld = World &
 export function createWorld(options: CreateWorldOptions = {}): AwsWorld {
   const config = resolveConfig(process.env, options);
   const clients = options.clients ?? createClients(config);
+  // A KMS client only for a key list with kmsCiphertext entries, and only
+  // if the caller gave none.
+  const needsKms =
+    config.encryptionKeys !== undefined && usesKms(config.encryptionKeys);
+  const ownKms: KMSClient | undefined =
+    needsKms && !clients.kms ? createKmsClient(config) : undefined;
+  const kms = clients.kms ?? ownKms;
+  const keyList =
+    config.encryptionKeys !== undefined && config.encryptionKeys.length > 0
+      ? createKeyListResolver(
+          config.encryptionKeys,
+          needsKms && kms
+            ? {
+                kms,
+                ...(config.kmsKeyId !== undefined && {
+                  keyId: config.kmsKeyId,
+                }),
+                ...(config.kmsEncryptionContext !== undefined && {
+                  encryptionContext: config.kmsEncryptionContext,
+                }),
+              }
+            : undefined
+        )
+      : undefined;
+  // Unwraps the KMS keys now, in the background, so the first run does not
+  // wait for KMS. A failure is only remembered until the next use tries
+  // again: start() rejects with it, and in Lambda mode the delivery that
+  // needs the key fails (and is redelivered) rather than store plaintext.
+  keyList?.unwrapAll().catch(() => {});
+  const getEncryptionKeyForRun = config.getEncryptionKeyForRun
+    ? toWorldKeyFunction(config.getEncryptionKeyForRun)
+    : keyList && toWorldKeyFunction(keyList.resolve);
   // Reads resolve payloads in S3 even without a bucket configured now.
   const payloads = new PayloadStore({
     s3: clients.s3,
@@ -170,6 +213,10 @@ export function createWorld(options: CreateWorldOptions = {}): AwsWorld {
     }),
     capabilities: STORAGE_CAPABILITIES,
 
+    // Without keys the property is absent, which the runtime reads as
+    // "store unencrypted".
+    ...(getEncryptionKeyForRun && { getEncryptionKeyForRun }),
+
     ...storage,
 
     queueAuthMode: queue.queueAuthMode,
@@ -187,10 +234,13 @@ export function createWorld(options: CreateWorldOptions = {}): AwsWorld {
     recover,
 
     start() {
-      // Recovery runs before the worker starts: when it fails (a missing
-      // index, a throttled query), start() rejects with no worker running,
-      // and the next start() recovers and starts it.
+      // The KMS keys and recovery come before the worker starts: when either
+      // fails (KMS access denied, a missing index, a throttled query),
+      // start() rejects with no worker running, and the next start() tries
+      // again. So a worker never starts without the keys of the runs it
+      // picks up.
       starting ??= (async () => {
+        await keyList?.unwrapAll();
         if (!queue.canStartWorker()) return;
         await recover();
         await queue.startWorker();
@@ -210,6 +260,7 @@ export function createWorld(options: CreateWorldOptions = {}): AwsWorld {
         await queue.close();
         await streamer.close();
         if (!options.clients) destroyClients(clients);
+        ownKms?.destroy();
       })();
       return closing;
     },
@@ -392,6 +443,10 @@ export {
   type AwsWorldOptions,
   resolveConfig,
 } from './config.js';
+export type {
+  AwsEncryptionKeyEntry,
+  GetEncryptionKeyForRun,
+} from './encryption.js';
 export {
   DEFAULT_MAX_RECEIVE_COUNT,
   DEPLOYMENT_ID,

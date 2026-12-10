@@ -1,4 +1,5 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { KMSClient } from '@aws-sdk/client-kms';
 import { S3Client } from '@aws-sdk/client-s3';
 import { SQSClient } from '@aws-sdk/client-sqs';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
@@ -10,6 +11,12 @@ export interface AwsClients {
   documents: DynamoDBDocumentClient;
   sqs: SQSClient;
   s3: S3Client;
+  /**
+   * Decrypts the `kmsCiphertext` encryption keys. Only needed when the key
+   * list has one; without it the World creates its own, in the same region
+   * and at the same endpoint as the others.
+   */
+  kms?: KMSClient;
 }
 
 export type ClientConfig = Pick<AwsWorldConfig, 'region' | 'endpoint'>;
@@ -74,10 +81,23 @@ export function createClients(config: ClientConfig): AwsClients {
   return { dynamodb, documents, sqs, s3 };
 }
 
+/**
+ * Creates the KMS client the World decrypts `kmsCiphertext` keys with, in
+ * the same region and at the same endpoint as {@link createClients}'s. Not
+ * part of `createClients()`: a World without KMS keys never needs it.
+ */
+export function createKmsClient(config: ClientConfig): KMSClient {
+  return new KMSClient({
+    region: config.region,
+    ...(config.endpoint !== undefined && { endpoint: config.endpoint }),
+  });
+}
+
 /** Releases the sockets held by every client. */
 export function destroyClients(clients: AwsClients): void {
   clients.documents.destroy();
   clients.dynamodb.destroy();
   clients.sqs.destroy();
   clients.s3.destroy();
+  clients.kms?.destroy();
 }

@@ -1,3 +1,11 @@
+import {
+  type AwsEncryptionKeyEntry,
+  encryptionKeyProblems,
+  type GetEncryptionKeyForRun,
+  parseEncryptionKeysEnv,
+  usesKms,
+} from './encryption.js';
+
 /**
  * Configuration for the AWS World.
  *
@@ -64,6 +72,42 @@ export interface AwsWorldConfig {
    * 0 recovers on every start. Env: `WORKFLOW_AWS_RECOVERY_INTERVAL_SECONDS`.
    */
   recoveryIntervalSeconds: number;
+  /**
+   * Root keys for the runtime's end-to-end encryption of workflow data
+   * (inputs, outputs, errors, hook payloads and metadata, stream chunks).
+   * Each run uses the newest entry whose `from` is at or before the run's
+   * creation time and derives its own key from that entry's root key with
+   * HKDF. Runs created before the oldest entry, or under an entry with a
+   * `null` key, are stored unencrypted, so a new entry's `from` has to be
+   * later than the time every process has loaded it. A root key is given in
+   * the clear (`key`) or wrapped by AWS KMS (`kmsCiphertext`).
+   *
+   * Env: `WORKFLOW_AWS_ENCRYPTION_KEYS`, a JSON array of entries with base64
+   * keys. Unset or empty: no encryption. Can't be combined with
+   * `getEncryptionKeyForRun`.
+   */
+  encryptionKeys?: AwsEncryptionKeyEntry[];
+  /**
+   * The KMS key the `kmsCiphertext` entries were encrypted under (key id,
+   * ARN or alias), passed as `KeyId` to `Decrypt` so a blob of any other key
+   * is refused. Optional. Env: `WORKFLOW_AWS_KMS_KEY_ID`.
+   */
+  kmsKeyId?: string;
+  /**
+   * The encryption context the `kmsCiphertext` entries were encrypted with,
+   * passed to every `Decrypt`. Env: `WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT`, a
+   * JSON object of string values.
+   */
+  kmsEncryptionContext?: Record<string, string>;
+  /**
+   * Resolves each run's 32-byte encryption key, or `undefined` to store the
+   * run unencrypted, for key schemes `encryptionKeys` doesn't cover. Every
+   * process must return the same key for a run, and the runtime calls it
+   * several times per delivery, so cache any I/O it does. Errors fail the
+   * operation that needed the key. No variable; can't be combined with
+   * `encryptionKeys` or `WORKFLOW_AWS_ENCRYPTION_KEYS`.
+   */
+  getEncryptionKeyForRun?: GetEncryptionKeyForRun;
 }
 
 export type AwsWorldOptions = Partial<AwsWorldConfig>;
@@ -76,7 +120,11 @@ export const ENV = {
   bucket: 'WORKFLOW_AWS_BUCKET',
   endpoint: 'WORKFLOW_AWS_ENDPOINT',
   baseUrl: 'WORKFLOW_AWS_BASE_URL',
+  kmsKeyId: 'WORKFLOW_AWS_KMS_KEY_ID',
 } as const;
+
+export const ENCRYPTION_KEYS_ENV = 'WORKFLOW_AWS_ENCRYPTION_KEYS';
+export const KMS_ENCRYPTION_CONTEXT_ENV = 'WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT';
 
 export const NUMBER_ENV = {
   concurrency: 'WORKFLOW_AWS_CONCURRENCY',
@@ -252,6 +300,13 @@ export function resolveConfig(
     problems.push(hookRetentionLimitProblem(env));
   }
 
+  const encryption = encryptionSettings(
+    env,
+    options,
+    pick('kmsKeyId'),
+    problems
+  );
+
   if (problems.length > 0) {
     throw new AwsWorldConfigError(problems);
   }
@@ -270,6 +325,113 @@ export function resolveConfig(
     pollWaitSeconds,
     streamPollIntervalMs,
     recoveryIntervalSeconds,
+    ...encryption,
+  };
+}
+
+type EncryptionSettings = Pick<
+  AwsWorldConfig,
+  | 'encryptionKeys'
+  | 'kmsKeyId'
+  | 'kmsEncryptionContext'
+  | 'getEncryptionKeyForRun'
+>;
+
+/**
+ * The encryption options, each explicit or else from its variable. A key
+ * list is validated here, so `createWorld()` refuses to start on a
+ * malformed one instead of failing every encrypted run it picks up. So are
+ * KMS settings that would do nothing (no entry is wrapped by KMS): a
+ * process configured for KMS but given a list without it most likely got
+ * the wrong list.
+ */
+function encryptionSettings(
+  env: Env,
+  options: AwsWorldOptions,
+  kmsKeyId: string | undefined,
+  problems: string[]
+): EncryptionSettings {
+  let encryptionKeys = options.encryptionKeys;
+  let keysSource = '`encryptionKeys`';
+  if (encryptionKeys === undefined) {
+    keysSource = ENCRYPTION_KEYS_ENV;
+    const parsed = parseEncryptionKeysEnv(env[ENCRYPTION_KEYS_ENV]);
+    if (parsed.problem) {
+      problems.push(`${ENCRYPTION_KEYS_ENV} ${parsed.problem}`);
+    }
+    encryptionKeys = parsed.entries;
+  }
+  let keysValid = true;
+  if (encryptionKeys !== undefined) {
+    const found = encryptionKeyProblems(encryptionKeys);
+    keysValid = found.length === 0;
+    problems.push(...found.map((problem) => `${keysSource}: ${problem}`));
+  }
+
+  let kmsEncryptionContext: unknown = options.kmsEncryptionContext;
+  let contextSource = '`kmsEncryptionContext`';
+  if (kmsEncryptionContext === undefined) {
+    contextSource = KMS_ENCRYPTION_CONTEXT_ENV;
+    const raw = env[KMS_ENCRYPTION_CONTEXT_ENV]?.trim();
+    if (raw) {
+      try {
+        kmsEncryptionContext = JSON.parse(raw);
+      } catch {
+        kmsEncryptionContext = raw;
+      }
+    }
+  }
+  if (
+    kmsEncryptionContext !== undefined &&
+    (typeof kmsEncryptionContext !== 'object' ||
+      kmsEncryptionContext === null ||
+      Array.isArray(kmsEncryptionContext) ||
+      !Object.values(kmsEncryptionContext).every(
+        (value) => typeof value === 'string'
+      ))
+  ) {
+    problems.push(
+      `${contextSource} must be a JSON object of string values, such as {"app":"my-app"}`
+    );
+    kmsEncryptionContext = undefined;
+  }
+  const context =
+    kmsEncryptionContext &&
+    Object.keys(kmsEncryptionContext as object).length > 0
+      ? (kmsEncryptionContext as Record<string, string>)
+      : undefined;
+
+  const getEncryptionKeyForRun = options.getEncryptionKeyForRun;
+  if (getEncryptionKeyForRun !== undefined) {
+    if (typeof getEncryptionKeyForRun !== 'function') {
+      problems.push('`getEncryptionKeyForRun` must be a function');
+    } else if (encryptionKeys !== undefined) {
+      problems.push(
+        `pass either \`getEncryptionKeyForRun\` or encryption keys (\`encryptionKeys\` or ${ENCRYPTION_KEYS_ENV}), not both`
+      );
+    }
+  }
+
+  const kms =
+    keysValid &&
+    getEncryptionKeyForRun === undefined &&
+    Array.isArray(encryptionKeys) &&
+    usesKms(encryptionKeys);
+  if (keysValid && !kms) {
+    const noEffect = `has no effect: no entry of \`encryptionKeys\` or ${ENCRYPTION_KEYS_ENV} has a kmsCiphertext`;
+    if (kmsKeyId !== undefined) {
+      problems.push(`${ENV.kmsKeyId} (\`kmsKeyId\`) ${noEffect}`);
+    }
+    if (context !== undefined) {
+      problems.push(`${contextSource} ${noEffect}`);
+    }
+  }
+
+  return {
+    ...(encryptionKeys !== undefined && { encryptionKeys }),
+    ...(kmsKeyId !== undefined && { kmsKeyId }),
+    ...(context !== undefined && { kmsEncryptionContext: context }),
+    ...(getEncryptionKeyForRun !== undefined && { getEncryptionKeyForRun }),
   };
 }
 
