@@ -45,7 +45,7 @@ pnpm add @joaquingiorgis/world-aws @workflow/world
 Requires Node.js 22 or later and `@workflow/world` 5.2 or later, a peer
 dependency. The `workflow` package brings it only through `@workflow/core`,
 so add it yourself, at the version your `workflow` uses. This release was
-tested with `@workflow/world` 5.4.4 and `@workflow/world-testing` 5.1.11.
+tested with `@workflow/world` 5.4.4 and `@workflow/world-testing` 5.1.12.
 The AWS SDK v3 clients for DynamoDB, SQS and S3 come as dependencies.
 
 The package is ESM only. `import` it (the Workflow runtime loads Worlds
