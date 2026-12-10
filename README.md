@@ -14,7 +14,8 @@ too large for either.
   an S3 bucket.
 - Passes every test the `@workflow/world-testing` suite runs for a World
   with `queueAuthMode: 'skip'` (it skips its queue-auth tests for those),
-  at spec 8 and spec 9 (spec 9 is opt-in, `WORKFLOW_SPEC_VERSION=9`).
+  at spec 8 and spec 9 (see [Storage](#storage) for which one new runs
+  get).
 
 See [Status](#status) for what has and has not been tested.
 
@@ -43,8 +44,8 @@ pnpm add @joaquingiorgis/world-aws @workflow/world
 Requires Node.js 22 or later and `@workflow/world` 5.2 or later, a peer
 dependency. The `workflow` package brings it only through `@workflow/core`,
 so add it yourself, at the version your `workflow` uses. This release was
-tested with `@workflow/world` 5.2.0. The AWS SDK v3 clients for DynamoDB,
-SQS and S3 come as dependencies.
+tested with `@workflow/world` 5.4.4 and `@workflow/world-testing` 5.1.11.
+The AWS SDK v3 clients for DynamoDB, SQS and S3 come as dependencies.
 
 The package is ESM only. `import` it (the Workflow runtime loads Worlds
 with `import()`); `require()` from CommonJS works from Node.js 22.12 on.
@@ -420,8 +421,10 @@ claim that loses learns the owner from the cancellation reasons and
 answers `hook_conflict` with `conflictingRunId`.
 
 Capabilities: `hookRetention`, `atomicStartHook`, `hookResumeDedup`,
-`hookForceClaim`, `dynamicWorkflowCode` and `inBandFence` (so spec 9 runs
-are possible with `WORKFLOW_SPEC_VERSION=9`). `maxConcurrency` is not
+`hookForceClaim`, `dynamicWorkflowCode` and `inBandFence`, so spec 9 runs
+are possible. `@workflow/world` picks the spec new runs get: 5.4 makes it
+spec 9 for a World with the fence, 5.2 spec 8;
+`WORKFLOW_SPEC_VERSION=8` or `9` chooses one. `maxConcurrency` is not
 declared: SQS standard queues cannot serialize a run's orchestrator
 deliveries across processes; within a process they wait for each other,
 and the in-band fence keeps an overlap across processes safe.

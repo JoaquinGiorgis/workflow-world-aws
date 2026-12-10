@@ -159,8 +159,10 @@ export function createWorld(options: CreateWorldOptions = {}): AwsWorld {
   };
 
   return {
-    // Spec 9 runs only on request (`WORKFLOW_SPEC_VERSION=9`): the storage
-    // implements the in-band fence they need. `maxConcurrency` is not
+    // Spec 9 runs are possible because the storage implements the in-band
+    // fence they need; whether they are the default without
+    // `WORKFLOW_SPEC_VERSION` is up to @workflow/world (5.2: spec 8, 5.4:
+    // spec 9). `maxConcurrency` is not
     // declared: SQS standard queues cannot serialize a run's orchestrator
     // deliveries across processes (see `queue/consumer.ts`).
     specVersion: mintedSpecVersion(process.env, {

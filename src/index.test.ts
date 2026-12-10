@@ -61,16 +61,18 @@ describe('createWorld', () => {
     expect(() => createWorld(options).close()).not.toThrow();
   });
 
-  it('declares the minted spec version', async () => {
+  // @workflow/world picks the default: 5.4 mints spec 9 for a World that
+  // fences in-band writes, where 5.2 minted spec 8 unless asked for 9.
+  it('creates spec 9 runs by default, since the storage fences in-band writes', async () => {
     const world = createWorld(options);
-    expect(world.specVersion).toBe(SPEC_VERSION_DEFAULT_MINTED);
+    expect(world.specVersion).toBe(SPEC_VERSION_SINGLE_ORCHESTRATOR);
     await world.close?.();
   });
 
-  it('creates spec 9 runs on request, since the storage fences in-band writes', async () => {
-    vi.stubEnv('WORKFLOW_SPEC_VERSION', '9');
+  it('creates spec 8 runs on request', async () => {
+    vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     const world = createWorld(options);
-    expect(world.specVersion).toBe(SPEC_VERSION_SINGLE_ORCHESTRATOR);
+    expect(world.specVersion).toBe(SPEC_VERSION_DEFAULT_MINTED);
     await world.close?.();
   });
 
