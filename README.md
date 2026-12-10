@@ -115,6 +115,8 @@ unset. `createWorld()` validates everything up front and throws an
 | `WORKFLOW_AWS_ENDPOINT`           | `endpoint`         | no       | Endpoint for every client, for LocalStack or moto (`http://localhost:4566`)             |
 | `WORKFLOW_AWS_BASE_URL`           | `baseUrl`          | no       | Base URL for HTTP deliveries. Default `WORKFLOW_LOCAL_BASE_URL`, then `localhost:$PORT` |
 
+Optional, for [encryption](#encryption); all unset, data is stored unencrypted:
+
 | Variable                              | Option                 | Description                                                                                        |
 | ------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------- |
 | `WORKFLOW_AWS_ENCRYPTION_KEYS`        | `encryptionKeys`       | JSON array of root keys; turns on [encryption](#encryption). Unset or empty: data is not encrypted |
@@ -492,8 +494,10 @@ locally. KMS is never called per run.
 So a KMS outage stops new processes (Lambda cold starts, scale-up), not
 the ones already running.
 
-**Cost.** One `Decrypt` per `kmsCiphertext` entry per process, so one per
-Lambda cold start, plus a few microseconds of HKDF per key the runtime
+**Cost.** One `Decrypt` per `kmsCiphertext` entry each time a process
+creates the World (`createWorld()` unwraps them in the background even if
+it never touches a run), so one per Lambda cold start, plus a few
+microseconds of HKDF per key the runtime
 asks for.
 
 **IAM.** Every process with the list needs `kms:Decrypt` on the KMS key,
@@ -789,10 +793,12 @@ and the variable or option to set.
 AWS KMS (…)`.** The process could not unwrap a root key; the name in
 parentheses is KMS's error. `AccessDeniedException`: the role has no
 `kms:Decrypt` on the key, or the context does not match the policy's
-condition. `InvalidCiphertextException`: the blob was made under another
-key than `WORKFLOW_AWS_KMS_KEY_ID`, or with another encryption context
-than `WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT`. `world.start()` rejects with
-it; in Lambda mode, the records that need the key fail until it works.
+condition. `IncorrectKeyException`: the blob was made under another key
+than `WORKFLOW_AWS_KMS_KEY_ID`. `InvalidCiphertextException`: it was made
+with another encryption context than
+`WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT`, or the blob is damaged.
+`world.start()` rejects with it; in Lambda mode, the records that need
+the key fail until it works.
 
 **`MissingTableIndexError: The DynamoDB table "…" has no index "GSI3"`.**
 The table was created without GSI3. See

@@ -1,3 +1,4 @@
+import { DecryptCommand, KMSClient } from '@aws-sdk/client-kms';
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -604,6 +605,52 @@ describe('createSqsLambdaHandler', () => {
     await lambda(event(record({ payload: { runId: 'wrun_A' } })));
     await lambda(event(record({ payload: { runId: 'wrun_A' } })));
     expect(factory).toHaveBeenCalledTimes(1);
+  });
+  it('reports a record whose run needs a KMS key that cannot be unwrapped', async () => {
+    // Stands in for the runtime, which asks the World for the run's key
+    // before it reads or writes the run's payloads.
+    const kms = mockClient(KMSClient);
+    kms.on(DecryptCommand).rejects(
+      Object.assign(new Error('not authorized'), {
+        name: 'AccessDeniedException',
+      })
+    );
+    try {
+      const errors: unknown[] = [];
+      const target = world(
+        async (payload) => {
+          try {
+            await target.getEncryptionKeyForRun?.(
+              (payload as { runId: string }).runId
+            );
+          } catch (error) {
+            errors.push(error);
+            throw error;
+          }
+        },
+        {
+          encryptionKeys: [{ id: 'k1', from: 0, kmsCiphertext: 'AQIDBA==' }],
+        }
+      );
+      const lambda = createSqsLambdaHandler({ world: target, recover: false });
+      const failed = record({
+        payload: { runId: 'wrun_01KF0000000000000000000000' },
+      });
+
+      expect(await lambda(event(failed))).toEqual({
+        batchItemFailures: [{ itemIdentifier: failed.messageId }],
+      });
+      expect(errors.map(String)).toEqual([
+        expect.stringMatching(
+          /encryption key entry "k1" with AWS KMS \(AccessDeniedException\)/
+        ),
+      ]);
+      // Nothing is written back for the run: no plaintext, no state change.
+      expect(ddb.commandCalls(PutCommand)).toHaveLength(0);
+      expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    } finally {
+      kms.restore();
+    }
   });
 });
 

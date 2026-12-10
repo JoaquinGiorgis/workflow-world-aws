@@ -304,6 +304,47 @@ describe('kmsCiphertext entries', () => {
     await expect(resolver.unwrapAll()).rejects.toThrow(/16 bytes/);
   });
 
+  it('accepts a kmsCiphertext as raw bytes', async () => {
+    const client = new KMSClient({ region: 'us-east-1' });
+    const kms = mockClient(client);
+    kms.on(DecryptCommand).resolves({ Plaintext: new Uint8Array(plaintext) });
+    const resolver = createKeyListResolver(
+      [
+        {
+          id: 'kms-bytes',
+          from: T0,
+          kmsCiphertext: new Uint8Array(ciphertext),
+        },
+      ],
+      { kms: client }
+    );
+    const runId = runIdAt(T0);
+    expect(hex(await resolver.resolve(runId))).toBe(
+      hex(await plainEquivalent.resolve(runId))
+    );
+    const sent = kms.commandCalls(DecryptCommand)[0]?.args[0].input;
+    expect(Buffer.from(sent?.CiphertextBlob ?? []).equals(ciphertext)).toBe(
+      true
+    );
+  });
+
+  it('does not unwrap a KMS entry hidden under a later null entry', async () => {
+    const client = new KMSClient({ region: 'us-east-1' });
+    const kms = mockClient(client);
+    kms.on(DecryptCommand).resolves({ Plaintext: new Uint8Array(plaintext) });
+    const resolver = createKeyListResolver(
+      [{ id: 'off', from: T0 + 30 * DAY, key: null }, kmsEntry],
+      { kms: client }
+    );
+    expect(await resolver.resolve(runIdAt(T0 + 31 * DAY))).toBeUndefined();
+    expect(kms.commandCalls(DecryptCommand)).toHaveLength(0);
+    const runId = runIdAt(T0 + DAY);
+    expect(hex(await resolver.resolve(runId))).toBe(
+      hex(await plainEquivalent.resolve(runId))
+    );
+    expect(kms.commandCalls(DecryptCommand)).toHaveLength(1);
+  });
+
   it('needs a KMS client', () => {
     expect(() => createKeyListResolver([kmsEntry])).toThrow(/KMS client/);
   });
@@ -412,6 +453,20 @@ describe('encryption configuration', () => {
     vi.stubEnv('WORKFLOW_AWS_ENCRYPTION_KEYS', '{"id":"k1"}');
     expect(problemsOf(() => createWorld(options))).toEqual([
       'WORKFLOW_AWS_ENCRYPTION_KEYS must be a JSON array of { id, from, key or kmsCiphertext }',
+    ]);
+  });
+
+  it('refuses a callback together with an empty key list', () => {
+    expect(
+      problemsOf(() =>
+        createWorld({
+          ...options,
+          encryptionKeys: [],
+          getEncryptionKeyForRun: async () => undefined,
+        })
+      )
+    ).toEqual([
+      'pass either `getEncryptionKeyForRun` or encryption keys (`encryptionKeys` or WORKFLOW_AWS_ENCRYPTION_KEYS), not both',
     ]);
   });
 

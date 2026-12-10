@@ -531,6 +531,10 @@ async function main(): Promise<void> {
       console.log(
         `WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT='${key.kmsEncryptionContext}'`
       );
+      console.log(
+        '# This is a new root key. If you already use a WORKFLOW_AWS_ENCRYPTION_KEYS printed earlier,\n' +
+          '# add this entry to that list instead of replacing it, or runs encrypted under the earlier key become unreadable.'
+      );
     } finally {
       kms.destroy();
     }

@@ -18,7 +18,7 @@ import { decodeTime } from 'ulid';
  * One root key of an encryption key list, and the time from which it
  * applies. Exactly one of `key` and `kmsCiphertext`.
  */
-export interface AwsEncryptionKeyEntry {
+export type AwsEncryptionKeyEntry = {
   /** Names the entry in error messages. Unique within the list. */
   id: string;
   /**
@@ -27,19 +27,26 @@ export interface AwsEncryptionKeyEntry {
    * `Date`, or epoch milliseconds.
    */
   from: string | Date | number;
-  /**
-   * A 32-byte root key, as a base64 string or raw bytes, or `null` for "no
-   * key": runs created from `from` until the next entry are stored
-   * unencrypted.
-   */
-  key?: string | Uint8Array | null;
-  /**
-   * The 32-byte root key encrypted by AWS KMS: the `CiphertextBlob` of
-   * `aws kms generate-data-key-without-plaintext --key-spec AES_256`, as
-   * base64 or raw bytes. Decrypted with KMS once per process.
-   */
-  kmsCiphertext?: string | Uint8Array;
-}
+} & (
+  | {
+      /**
+       * A 32-byte root key, as a base64 string or raw bytes, or `null` for
+       * "no key": runs created from `from` until the next entry are stored
+       * unencrypted.
+       */
+      key: string | Uint8Array | null;
+      kmsCiphertext?: undefined;
+    }
+  | {
+      /**
+       * The 32-byte root key encrypted by AWS KMS: the `CiphertextBlob` of
+       * `aws kms generate-data-key-without-plaintext --key-spec AES_256`, as
+       * base64 or raw bytes. Decrypted with KMS once per process.
+       */
+      kmsCiphertext: string | Uint8Array;
+      key?: undefined;
+    }
+);
 
 /**
  * Resolves a run's 32-byte encryption key from its ID, or `undefined` to
