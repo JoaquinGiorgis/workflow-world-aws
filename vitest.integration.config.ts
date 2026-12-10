@@ -10,5 +10,8 @@ export default defineConfig({
     testTimeout: 60_000,
     hookTimeout: 60_000,
     fileParallelism: false,
+    // Transformed rather than loaded by Node, so that a test file's vi.mock
+    // reaches the modules the suite imports (world-testing-encrypted).
+    server: { deps: { inline: ['@workflow/world-testing'] } },
   },
 });

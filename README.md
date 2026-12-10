@@ -885,7 +885,10 @@ the queue and Lambda mode end to end on the emulator's SQS (Lambda events
 built from real `ReceiveMessage` calls), S3 offload, and the `@workflow/world-testing` suite (all but its
 queue-auth tests, which it skips for this World's `queueAuthMode:
 'skip'`) at spec 8 and spec 9 against the World
-bundled with tsup, each test with its own table and queues. moto does not
+bundled with tsup, each test with its own table and queues, and once more
+at spec 8 with encryption on. Encryption is also tested end to end with
+the emulator's KMS: a wrapped root key unwrapped by a real `Decrypt`, a
+run stored encrypted and read back by another World. moto does not
 isolate concurrent `TransactWriteItems`, so against moto the storage
 suites send their DynamoDB requests one at a time (the world-testing
 servers do not). Set `WORKFLOW_AWS_EMULATOR` (`moto`, `localstack` or

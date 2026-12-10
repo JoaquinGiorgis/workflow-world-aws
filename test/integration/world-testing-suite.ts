@@ -21,7 +21,7 @@
  * against moto only, the idempotency tests (see {@link skipIdempotency}).
  */
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,14 +70,71 @@ type Suite = (world: string) => void;
 const load = async (name: string, exported: string) =>
   ((await import(suite(name))) as Record<string, Suite>)[exported] as Suite;
 
+export interface WorldTestingSuiteOptions {
+  /**
+   * Run every server with encryption on: `WORKFLOW_AWS_ENCRYPTION_KEYS`
+   * holds a root key of the file's own (a plaintext `key` entry from a
+   * minute ago, so no server needs KMS). The suite's tests read run
+   * outputs without a key, so the calling file has to decrypt them for it
+   * (see `world-testing-encrypted.test.ts`).
+   */
+  encrypted?: boolean;
+}
+
 /**
  * Registers the suite's tests in the calling file. The app servers create
  * the spec `specVersion` runs (`WORKFLOW_SPEC_VERSION`); spec 9 is possible
  * because the World declares the in-band fence.
  */
 export async function registerWorldTestingSuite(
-  specVersion: 8 | 9
+  specVersion: 8 | 9,
+  options: WorldTestingSuiteOptions = {}
 ): Promise<void> {
+  const world = useWorldTestingServers(
+    specVersion,
+    options.encrypted
+      ? {
+          WORKFLOW_AWS_ENCRYPTION_KEYS: JSON.stringify([
+            {
+              id: 'world-testing',
+              from: new Date(Date.now() - 60_000).toISOString(),
+              key: randomBytes(32).toString('base64'),
+            },
+          ]),
+        }
+      : {}
+  );
+
+  (await load('addition', 'addition'))(world);
+  (await load('event-ids', 'eventIds'))(world);
+  const idempotency = await load('idempotency', 'idempotency');
+  if (skipIdempotency) {
+    describe.skip('idempotency (moto in CI: see skipIdempotency)', () => {
+      idempotency(world);
+    });
+  } else {
+    idempotency(world);
+  }
+  (await load('in-band-fence', 'inBandFence'))(world);
+  (await load('hooks', 'hooks'))(world);
+  (await load('null-byte', 'nullByte'))(world);
+  (await load('queue-auth', 'queueAuth'))(world);
+  (await load('errors', 'errors'))(world);
+  (await load('inline-execution', 'inlineExecution'))(world);
+  (await load('lineage', 'lineage'))(world);
+  (await load('resolve-data', 'resolveData'))(world);
+}
+
+/**
+ * Prepares the app servers of `@workflow/world-testing` in the calling file
+ * (or `describe` block): bundles the World once, and before each test
+ * points the `WORKFLOW_AWS_*` variables (plus `env`) at a fresh table and
+ * fresh queues. Returns the bundled World's path, for `startServer()`.
+ */
+export function useWorldTestingServers(
+  specVersion: 8 | 9,
+  env: Record<string, string> = {}
+): string {
   let clients: AwsClients;
   const saved = { ...process.env };
 
@@ -134,6 +191,7 @@ export async function registerWorldTestingSuite(
       WORKFLOW_AWS_BUCKET: aws.bucket,
       WORKFLOW_AWS_POLL_WAIT_SECONDS: '1',
       WORKFLOW_AWS_STREAM_POLL_INTERVAL_MS: '50',
+      ...env,
     });
   }, 60_000);
 
@@ -152,24 +210,7 @@ export async function registerWorldTestingSuite(
     destroyClients(clients);
   });
 
-  (await load('addition', 'addition'))(world);
-  (await load('event-ids', 'eventIds'))(world);
-  const idempotency = await load('idempotency', 'idempotency');
-  if (skipIdempotency) {
-    describe.skip('idempotency (moto in CI: see skipIdempotency)', () => {
-      idempotency(world);
-    });
-  } else {
-    idempotency(world);
-  }
-  (await load('in-band-fence', 'inBandFence'))(world);
-  (await load('hooks', 'hooks'))(world);
-  (await load('null-byte', 'nullByte'))(world);
-  (await load('queue-auth', 'queueAuth'))(world);
-  (await load('errors', 'errors'))(world);
-  (await load('inline-execution', 'inlineExecution'))(world);
-  (await load('lineage', 'lineage'))(world);
-  (await load('resolve-data', 'resolveData'))(world);
+  return world;
 }
 
 /** Attributes the state dump leaves out: keys it prints otherwise, indexes. */

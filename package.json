@@ -78,6 +78,7 @@
     "@biomejs/biome": "^2.6.8",
     "@changesets/cli": "^3.0.3",
     "@types/node": "^22.20.5",
+    "@workflow/core": "5.9.2",
     "@workflow/world": "^5.4.4",
     "@workflow/world-testing": "5.1.11",
     "aws-sdk-client-mock": "^4.1.0",
