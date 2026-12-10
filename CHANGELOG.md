@@ -1,5 +1,15 @@
 # @joaquingiorgis/world-aws
 
+## 0.2.0
+
+### Minor Changes
+
+- 0d0f190: Add end-to-end encryption: the World now provides the runtime's per-run keys from a list of root keys (`WORKFLOW_AWS_ENCRYPTION_KEYS` or `encryptionKeys`), each given in the clear or wrapped by AWS KMS and unwrapped once per process, or from a `getEncryptionKeyForRun` function. It stays off unless configured, so existing deployments and their data are unchanged.
+
+### Patch Changes
+
+- 88e7477: Refuse an out-of-band `wait_completed` on a spec 9 (single-orchestrator) run with 409 `wait-completion-in-band-only`, as world-postgres, world-local and world-vercel do and as the `@workflow/world` 5.4.4 conformance suite checks. `@workflow/world` 5.4 mints spec 9 runs by default for this World, where 5.2 minted spec 8; this release was tested with `@workflow/world` 5.4.4.
+
 ## 0.1.0
 
 ### Minor Changes
