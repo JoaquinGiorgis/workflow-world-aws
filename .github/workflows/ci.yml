@@ -73,8 +73,9 @@ jobs:
       - run: pnpm test:template
         working-directory: examples/hono
 
-  # The whole integration suite (storage, queue, streams, S3 offload and
-  # @workflow/world-testing at spec 8 and 9) against LocalStack, on every
+  # The whole integration suite (storage, queue, streams, S3 offload, KMS
+  # encryption and @workflow/world-testing at spec 8 and 9) against
+  # LocalStack, on every
   # run: unlike moto, LocalStack runs a TransactWriteItems in isolation, as
   # DynamoDB does. The community image needs no auth token; a
   # LOCALSTACK_AUTH_TOKEN secret, if the repository sets one, is passed on
@@ -88,7 +89,7 @@ jobs:
         ports:
           - 4566:4566
         env:
-          SERVICES: dynamodb,sqs,s3
+          SERVICES: dynamodb,sqs,s3,kms
           LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
         options: >-
           --health-cmd "curl -fs http://localhost:4566/_localstack/health"
