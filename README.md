@@ -543,7 +543,10 @@ still decrypts blobs made under its earlier key material.
 
 For local development, an entry can hold the root key itself:
 `{"id":"dev","from":"2020-01-01","key":"<base64>"}`, with the key from
-`openssl rand -base64 32`. The whole variable is then a secret.
+`openssl rand -base64 32`. The whole variable is then a secret. Against
+moto or LocalStack, `WORKFLOW_AWS_ENDPOINT=http://localhost:4566 pnpm
+bootstrap:local --kms` creates a KMS key and a wrapped root key on the
+emulator and prints the three variables.
 
 For a scheme the list cannot express (a key per tenant, say), pass
 `getEncryptionKeyForRun(runId, context)` to `createWorld()`. It returns the

@@ -7,6 +7,10 @@
  *
  *   WORKFLOW_AWS_ENDPOINT=http://localhost:4566 pnpm bootstrap:local
  *
+ * With `--kms` it also creates a KMS key (`alias/workflow`) and a root key
+ * wrapped by it, and prints the encryption variables
+ * ({@link createWrappedRootKey}). Each run makes a new root key.
+ *
  * It refuses to run without WORKFLOW_AWS_ENDPOINT so that it never creates
  * resources in a real AWS account by accident.
  */
@@ -25,6 +29,14 @@ import {
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb';
 import {
+  CreateAliasCommand,
+  CreateKeyCommand,
+  DescribeKeyCommand,
+  GenerateDataKeyWithoutPlaintextCommand,
+  type KMSClient,
+  NotFoundException,
+} from '@aws-sdk/client-kms';
+import {
   BucketAlreadyOwnedByYou,
   type BucketLocationConstraint,
   CreateBucketCommand,
@@ -39,6 +51,7 @@ import { TERMINAL_WORKFLOW_RUN_STATUSES } from '@workflow/world';
 import {
   type AwsClients,
   createClients,
+  createKmsClient,
   destroyClients,
 } from '../src/clients.js';
 import {
@@ -404,6 +417,74 @@ async function createBucket(
   }
 }
 
+/** The alias of the KMS key {@link createWrappedRootKey} creates. */
+export const KMS_KEY_ALIAS = 'alias/workflow';
+
+/** The encryption context {@link createWrappedRootKey} binds keys to. */
+export const KMS_ENCRYPTION_CONTEXT: Record<string, string> = {
+  app: 'workflow',
+};
+
+export interface WrappedRootKey {
+  /** WORKFLOW_AWS_ENCRYPTION_KEYS: one `kmsCiphertext` entry. */
+  encryptionKeys: string;
+  /** WORKFLOW_AWS_KMS_KEY_ID. */
+  kmsKeyId: string;
+  /** WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT. */
+  kmsEncryptionContext: string;
+}
+
+/**
+ * Creates a KMS key on the emulator (or reuses the one behind
+ * {@link KMS_KEY_ALIAS}) and a root key wrapped by it with
+ * `GenerateDataKeyWithoutPlaintext`, so the plaintext never leaves KMS, and
+ * returns the encryption variables. The entry applies from `now` on: runs
+ * created earlier stay unencrypted. Every call makes a new root key, so a
+ * list printed earlier no longer decrypts the runs of a new one.
+ */
+export async function createWrappedRootKey(
+  kms: KMSClient,
+  now = new Date()
+): Promise<WrappedRootKey> {
+  let keyId: string | undefined;
+  try {
+    const { KeyMetadata } = await kms.send(
+      new DescribeKeyCommand({ KeyId: KMS_KEY_ALIAS })
+    );
+    keyId = KeyMetadata?.KeyId;
+  } catch (error) {
+    if (!(error instanceof NotFoundException)) throw error;
+  }
+  if (keyId === undefined) {
+    const { KeyMetadata } = await kms.send(
+      new CreateKeyCommand({ Description: 'Workflow World root keys' })
+    );
+    keyId = requireValue(KeyMetadata?.KeyId, 'KeyId of the new KMS key');
+    await kms.send(
+      new CreateAliasCommand({ AliasName: KMS_KEY_ALIAS, TargetKeyId: keyId })
+    );
+  }
+  const { CiphertextBlob } = await kms.send(
+    new GenerateDataKeyWithoutPlaintextCommand({
+      KeyId: keyId,
+      KeySpec: 'AES_256',
+      EncryptionContext: KMS_ENCRYPTION_CONTEXT,
+    })
+  );
+  const ciphertext = requireValue(CiphertextBlob, 'CiphertextBlob');
+  return {
+    encryptionKeys: JSON.stringify([
+      {
+        id: `local-${now.getTime()}`,
+        from: now.toISOString(),
+        kmsCiphertext: Buffer.from(ciphertext).toString('base64'),
+      },
+    ]),
+    kmsKeyId: KMS_KEY_ALIAS,
+    kmsEncryptionContext: JSON.stringify(KMS_ENCRYPTION_CONTEXT),
+  };
+}
+
 function requireValue<T>(value: T | undefined, what: string): T {
   if (value === undefined) {
     throw new Error(`The emulator did not return ${what}`);
@@ -441,6 +522,19 @@ async function main(): Promise<void> {
   console.log(`WORKFLOW_AWS_WORKFLOW_QUEUE_URL=${result.workflowQueueUrl}`);
   console.log(`WORKFLOW_AWS_STEP_QUEUE_URL=${result.stepQueueUrl}`);
   console.log(`WORKFLOW_AWS_BUCKET=${result.bucket}`);
+  if (process.argv.includes('--kms')) {
+    const kms = createKmsClient(options);
+    try {
+      const key = await createWrappedRootKey(kms);
+      console.log(`WORKFLOW_AWS_ENCRYPTION_KEYS='${key.encryptionKeys}'`);
+      console.log(`WORKFLOW_AWS_KMS_KEY_ID=${key.kmsKeyId}`);
+      console.log(
+        `WORKFLOW_AWS_KMS_ENCRYPTION_CONTEXT='${key.kmsEncryptionContext}'`
+      );
+    } finally {
+      kms.destroy();
+    }
+  }
 }
 
 if (

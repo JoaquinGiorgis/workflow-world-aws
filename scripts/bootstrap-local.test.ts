@@ -11,6 +11,14 @@ import {
   UpdateTimeToLiveCommand,
 } from '@aws-sdk/client-dynamodb';
 import {
+  CreateAliasCommand,
+  CreateKeyCommand,
+  DescribeKeyCommand,
+  GenerateDataKeyWithoutPlaintextCommand,
+  KMSClient,
+  NotFoundException,
+} from '@aws-sdk/client-kms';
+import {
   BucketAlreadyOwnedByYou,
   CreateBucketCommand,
   S3Client,
@@ -23,9 +31,11 @@ import {
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createClients, destroyClients } from '../src/clients.js';
+import { resolveConfig } from '../src/config.js';
 import {
   type BootstrapOptions,
   bootstrapLocal,
+  createWrappedRootKey,
   optionsFromEnv,
 } from './bootstrap-local.js';
 
@@ -354,5 +364,79 @@ describe('optionsFromEnv', () => {
       stepQueueName: 'step',
       bucket: 'workflow-payloads',
     });
+  });
+});
+
+describe('createWrappedRootKey', () => {
+  const kmsClient = new KMSClient({ region: 'us-east-1', endpoint });
+  const kms = mockClient(kmsClient);
+  const blob = new Uint8Array([1, 2, 3, 4]);
+  const now = new Date('2026-12-10T12:00:00.000Z');
+
+  beforeEach(() => {
+    kms.reset();
+    kms.on(GenerateDataKeyWithoutPlaintextCommand).resolves({
+      CiphertextBlob: blob,
+    });
+  });
+
+  it('creates a key with an alias and prints a wrapped root key bound to a context', async () => {
+    kms
+      .on(DescribeKeyCommand)
+      .rejects(new NotFoundException({ message: 'no alias', $metadata: {} }));
+    kms.on(CreateKeyCommand).resolves({ KeyMetadata: { KeyId: 'key-1' } });
+    kms.on(CreateAliasCommand).resolves({});
+
+    const key = await createWrappedRootKey(kmsClient, now);
+
+    expect(kms.commandCalls(CreateAliasCommand)[0]?.args[0].input).toEqual({
+      AliasName: 'alias/workflow',
+      TargetKeyId: 'key-1',
+    });
+    expect(
+      kms.commandCalls(GenerateDataKeyWithoutPlaintextCommand)[0]?.args[0].input
+    ).toEqual({
+      KeyId: 'key-1',
+      KeySpec: 'AES_256',
+      EncryptionContext: { app: 'workflow' },
+    });
+    expect(JSON.parse(key.encryptionKeys)).toEqual([
+      {
+        id: `local-${now.getTime()}`,
+        from: '2026-12-10T12:00:00.000Z',
+        kmsCiphertext: Buffer.from(blob).toString('base64'),
+      },
+    ]);
+    expect(key.kmsKeyId).toBe('alias/workflow');
+    expect(JSON.parse(key.kmsEncryptionContext)).toEqual({ app: 'workflow' });
+    // What it prints is what the World accepts.
+    expect(
+      resolveConfig(
+        {},
+        {
+          region: 'us-east-1',
+          tableName: 'workflow',
+          workflowQueueUrl: queueUrl('workflow'),
+          stepQueueUrl: queueUrl('step'),
+          encryptionKeys: JSON.parse(key.encryptionKeys),
+          kmsKeyId: key.kmsKeyId,
+          kmsEncryptionContext: JSON.parse(key.kmsEncryptionContext),
+        }
+      ).encryptionKeys
+    ).toHaveLength(1);
+  });
+
+  it('reuses the key behind the alias', async () => {
+    kms
+      .on(DescribeKeyCommand)
+      .resolves({ KeyMetadata: { KeyId: 'key-0' } as never });
+
+    await createWrappedRootKey(kmsClient, now);
+
+    expect(kms.commandCalls(CreateKeyCommand)).toHaveLength(0);
+    expect(
+      kms.commandCalls(GenerateDataKeyWithoutPlaintextCommand)[0]?.args[0].input
+        .KeyId
+    ).toBe('key-0');
   });
 });
